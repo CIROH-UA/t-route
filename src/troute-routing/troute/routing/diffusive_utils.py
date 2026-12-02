@@ -771,7 +771,8 @@ def fp_refactored_qlat_iniq_dx_map(
                         i_index = linkid_indices[intpart][0]
                         j_index = linkid_indices[intpart][1]
                         qlat_link = qlat_g[:, i_index, j_index] # [m^2/sec]   
-                        q0_link   = initial_conditions.loc[intpart,'qu0']  
+                        #OLD: q0_link   = initial_conditions.loc[intpart,'qu0']  
+                        q0_link   = initial_conditions.loc[intpart,'qd0']  # q0 columns: qd0, vel0, depth0, x0, k0  
                         dx_link = param_df.loc[intpart, 'dx']
                         
                         sumql_link      = sumql_link + qlat_link*dx_link*decimalpart*10.0 #[m^3/s] 
@@ -1510,7 +1511,8 @@ def diffusive_input_data_v02(
                 qtrib_g[1:,frj] = junction_inflows.loc[head_segment]                
                 # TODO - if one of the tributary segments is a waterbody, it's initial conditions
                 # will not be in the initial_conditions array, but rather will be in the waterbodies_df array
-                qtrib_g[0,frj] = initial_conditions.loc[head_segment, 'qu0']    
+                #OLD: qtrib_g[0,frj] = initial_conditions.loc[head_segment, 'qu0']    
+                qtrib_g[0,frj] = initial_conditions.loc[head_segment, 'qd0']  # q0 columns: qd0, vel0, depth0, x0, k0 
          
     # ---------------------------------------------------------------------------------
     #                              Step 0-10

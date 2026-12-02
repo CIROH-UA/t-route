@@ -712,9 +712,14 @@ def _write_lite_restart(
         # retrieve/reconstruct t-route produced output dataframes
         q0 = values['q0']
         q0_ids = values['q0_ids']
-        q0 = pd.DataFrame(data=q0.reshape(len(q0_ids), -1),
-                          index=q0_ids,
-                          columns=['qu0','qd0','h0'])
+        #OLD: q0 = pd.DataFrame(data=q0.reshape(len(q0_ids), -1),
+        #OLD:                  index=q0_ids,
+        #OLD:                  columns=['qu0','qd0','h0'])
+        q0 = q0.reshape(len(q0_ids), -1)
+        # 5 columns = qd0, vel0, depth0, x0, k0; 3 columns = old format qu0, qd0, h0
+        q0_cols = (['qd0','vel0','depth0','x0','k0'] if q0.shape[1] == 5
+                   else ['qu0','qd0','h0'])
+        q0 = pd.DataFrame(data=q0, index=q0_ids, columns=q0_cols)
 
         waterbodies_df = values['waterbody_df']
         waterbodies_ids = values['waterbody_df_ids']

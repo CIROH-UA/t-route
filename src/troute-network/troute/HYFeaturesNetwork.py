@@ -723,7 +723,7 @@ class HYFeaturesNetwork(AbstractNetwork):
                 pd.DataFrame().from_dict(self.waterbody_connections,orient='index',columns=['lake_id'])
                 )
         LOG.info(f"gage crosswalk source: {crosswalk_source}")
-            
+
         # ------------------------------------------------------------------------------------------
         # 3. Everything below is derived from gages_df, whichever layer it came from.
         # ------------------------------------------------------------------------------------------
@@ -777,7 +777,7 @@ class HYFeaturesNetwork(AbstractNetwork):
                 last().
                 drop('hydroseq', axis=1)
             )
-
+  
             # Set waterbody types if DA is turned on:
             usgs_da = self.data_assimilation_parameters.get('reservoir_da',{}).get('reservoir_persistence_da',{}).get('reservoir_persistence_usgs',False)
             usace_da = self.data_assimilation_parameters.get('reservoir_da',{}).get('reservoir_persistence_da',{}).get('reservoir_persistence_usace',False)
@@ -817,7 +817,7 @@ class HYFeaturesNetwork(AbstractNetwork):
         n_cols = int(np.ceil(nts / qts_subdivisions))   # forcing columns covering nts routing steps
         dt = run.get("dt", None)
         col_t0 =self.t0.strftime('%Y%m%d%H%M')
-        import pdb; pdb.set_trace()
+
         if qlat_input_folder:
             qlat_input_folder = Path(qlat_input_folder)
             if "qlat_files" in run:

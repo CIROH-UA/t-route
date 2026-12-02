@@ -188,13 +188,24 @@ class AbstractNetwork(ABC):
 
     def new_q0(self, run_results):
         """
-        Prepare a new q0 dataframe with initial flow and depth to act as
-        a warmstate for the next simulation chunk.
+        OLD: Prepare a new q0 dataframe with initial flow and depth to act as
+        OLD: a warmstate for the next simulation chunk.
+        
+        Prepare a new q0 dataframe with the final flow, velocity, depth,
+        Muskingum X and Km to act as a warmstate for the next simulation chunk.
+        Columns: ["qd0", "vel0", "depth0", "x0", "k0"]
         """
         self._q0 = pd.concat(
             [
                 pd.DataFrame(
-                    r[1][:, [-3, -3, -1]], index=r[0], columns=["qu0", "qd0", "h0"]
+                    #OLD: r[1][:, [-3, -3, -1]], index=r[0], columns=["qu0", "qd0", "h0"]
+                    np.hstack([
+                        r[1][:, -3:],                                         # q, v, d at the final time step
+                        r[10][:, -2:] if len(r) > 10                          # X, Km at the final time step
+                        else np.zeros((r[1].shape[0], 2), dtype="float32"),   # (diffusive results have no r[10])
+                    ]),
+                    index=r[0],
+                    columns=["qd0", "vel0", "depth0", "x0", "k0"],  
                 )
                 for r in run_results
             ],
@@ -207,7 +218,10 @@ class AbstractNetwork(ABC):
         Update the starting water_elevation of each lake/reservoir
         with flow and depth values from q0
         """
-        self._waterbody_df.update(self._q0)
+        #OLD: self._waterbody_df.update(self._q0)
+        self._waterbody_df.update(
+            self._q0[["qd0", "depth0"]].rename(columns={"depth0": "h0"}) # waterbody_df uses qd0 & h0 (water elevation); rename depth0 to h0
+        )
 
     def new_t0(self, dt, nts):
         """
@@ -309,7 +323,8 @@ class AbstractNetwork(ABC):
         """
         if self._q0 is None:
             self._q0 =  pd.DataFrame(
-            0, index=self._dataframe.index, columns=["qu0", "qd0", "h0"], dtype="float32",
+            #OLD: 0, index=self._dataframe.index, columns=["qu0", "qd0", "h0"], dtype="float32",
+            0, index=self._dataframe.index, columns=["qd0", "vel0", "depth0", "x0", "k0"], dtype="float32",
             )
         return self._q0
 
@@ -704,7 +719,13 @@ class AbstractNetwork(ABC):
                 self._q0, self._t0 = nhd_io.read_lite_restart(
                     restart_parameters['lite_channel_restart_file']
                 )
-
+                # older lite restart files have columns qu0, qd0, h0
+                if "h0" in self._q0.columns:
+                    self._q0 = pd.DataFrame(
+                        {"qd0": self._q0["qd0"], "vel0": 0.0, "depth0": self._q0["h0"], "x0": 0.0, "k0": 0.0},
+                        index=self._q0.index, dtype="float32",
+                    )
+                
             elif restart_parameters.get("wrf_hydro_channel_restart_file", None):
                 if restart_parameters.get("wrf_hydro_channel_restart_input_type", None) == "reorder":
                     channel_restart_reader = nhd_io.get_channel_restart_from_wrf_hydro_reorder
@@ -718,6 +739,12 @@ class AbstractNetwork(ABC):
                     restart_parameters.get("wrf_hydro_channel_restart_downstream_flow_field_name", 'qlink2'),
                     restart_parameters.get("wrf_hydro_channel_restart_depth_flow_field_name", 'hlink'),
                     )
+                
+                # WRF-Hydro restart gives qu0, qd0, h0
+                self._q0 = pd.DataFrame(
+                    {"qd0": self._q0["qd0"], "vel0": 0.0, "depth0": self._q0["h0"], "x0": 0.0, "k0": 0.0},
+                    index=self._q0.index, dtype="float32",
+                )
 
                 t0_str = nhd_io.get_param_str(
                         restart_parameters["wrf_hydro_channel_restart_file"],
@@ -730,9 +757,9 @@ class AbstractNetwork(ABC):
             else:
                 # Set cold initial state
                 # assume to be zero
-                # 0, index=connections.keys(), columns=["qu0", "qd0", "h0",], dtype="float32"
                 self._q0 = pd.DataFrame(
-                    0, index=self.segment_index, columns=["qu0", "qd0", "h0"], dtype="float32",
+                    #OLD:0, index=self.segment_index, columns=["qu0", "qd0", "h0"], dtype="float32",
+                    0, index=self.segment_index, columns=["qd0", "vel0", "depth0", "x0", "k0"], dtype="float32",
                     )
 
                 # get initial time from user inputs
@@ -742,14 +769,25 @@ class AbstractNetwork(ABC):
             q0 = value_dict['q0']
             q0_ids = value_dict['q0_index']
             if len(q0)>0:
-                self._q0 = pd.DataFrame(data=q0.reshape(len(q0_ids), -1),
-                                        index=q0_ids,
-                                        columns=['qu0','qd0','h0'])
+                #self._q0 = pd.DataFrame(data=q0.reshape(len(q0_ids), -1),
+                #                        index=q0_ids,
+                #                        columns=['qu0','qd0','h0'])
+                q0 = q0.reshape(len(q0_ids), -1)
+                if q0.shape[1] == 5:    # qd0, vel0, depth0, x0, k0
+                    self._q0 = pd.DataFrame(data=q0, index=q0_ids,
+                                            columns=["qd0", "vel0", "depth0", "x0", "k0"])
+                else:                   # old format: qu0, qd0, h0
+                    self._q0 = pd.DataFrame(
+                        {"qd0": q0[:, 1], "vel0": 0.0, "depth0": q0[:, 2], "x0": 0.0, "k0": 0.0},
+                        index=q0_ids, dtype="float32",
+                    )
+                
                 self._t0 = value_dict['t0']
             else:
                 # Set cold initial state
                 self._q0 = pd.DataFrame(
-                    0, index=self.segment_index, columns=["qu0", "qd0", "h0"], dtype="float32",
+                    # OLD: 0, index=self.segment_index, columns=["qu0", "qd0", "h0"], dtype="float32",
+                    0, index=self.segment_index, columns=["qd0", "vel0", "depth0", "x0", "k0"], dtype="float32",
                     )
 
                 # get initial time from user inputs

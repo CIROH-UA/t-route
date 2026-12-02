@@ -931,7 +931,8 @@ def diffusive_input_data_v02(
                     segID = seg_list[seg]
 
                 # retrieve initial condition from initial_conditions DataFrame
-                iniq[seg, frj] = initial_conditions.loc[segID, 'qu0']
+                #OLD: iniq[seg, frj] = initial_conditions.loc[segID, 'qu0']
+                iniq[seg, frj] = initial_conditions.loc[segID, 'qd0']  # q0 columns: qd0, vel0, depth0, x0, k0
 
                 # set lower limit on initial flow condition
                 if iniq[seg, frj]<0.0001:
@@ -998,6 +999,7 @@ def diffusive_input_data_v02(
                 # TODO - if one of the tributary segments is a waterbody, it's initial conditions
                 # will not be in the initial_conditions array, but rather will be in the waterbodies_df array
                 qtrib_g[0,frj] = initial_conditions.loc[head_segment, 'qu0']    
+                qtrib_g[0,frj] = initial_conditions.loc[head_segment, 'qd0']  # q0 columns: qd0, vel0, depth0, x0, k0   
   
     # ---------------------------------------------------------------------------------
     #                              Step 0-10

@@ -116,11 +116,11 @@ class Config(BaseModel):
             streamflow_DA = da_parameters.streamflow_da
             if streamflow_DA:
                 streamflow_nudging = streamflow_DA.streamflow_nudging
-                streamflow_ekf = streamflow_DA.streamflow_ekf
+                streamflow_kalman_filter = streamflow_DA.streamflow_kalman_filter
                 network_type = values['network_topology_parameters'].supernetwork_parameters.network_type
                 if streamflow_nudging and network_type=='NHDNetwork':
                     assert streamflow_DA.gage_segID_crosswalk_file, 'Streamflow nudging is enabled on NHDNetwork, but gage_segID_crosswalk_file is missing.'
-                elif streamflow_ekf and network_type=='NHDNetwork':
+                elif streamflow_kalman_filter and network_type=='NHDNetwork':
                     assert streamflow_DA.gage_segID_crosswalk_file, 'Streamflow nudging is enabled on NHDNetwork, but gage_segID_crosswalk_file is missing.'
         return values
 
@@ -133,8 +133,8 @@ class Config(BaseModel):
             if streamflow_DA:
                 error_message = ""
                 streamflow_nudging = streamflow_DA.streamflow_nudging
-                streamflow_ekf = streamflow_DA.streamflow_ekf
-                if streamflow_nudging and streamflow_ekf:
+                streamflow_kalman_filter = streamflow_DA.streamflow_kalman_filter
+                if streamflow_nudging and streamflow_kalman_filter:
                     error_message = "Multiple types of streamflow data assimilation selected. Only one is allowed."
 
                 assert not error_message, error_message

@@ -800,7 +800,8 @@ def compute_nhd_routing_v02(
                             param_df_sub.index.values,
                             param_df_sub.columns.values,
                             param_df_sub.values,
-                            q0_sub.values.astype("float32"),
+                            #q0_sub.values.astype("float32"),
+                            q0_sub[["qd0", "vel0", "depth0"]].values.astype("float32"),  # initial q, v, d only (x0, k0 not passed)
                             qlat_sub.values.astype("float32"),
                             lake_segs,
                             waterbodies_df_sub.values,
@@ -1095,7 +1096,8 @@ def compute_nhd_routing_v02(
                             param_df_sub.index.values,
                             param_df_sub.columns.values,
                             param_df_sub.values,
-                            q0_sub.values.astype("float32"),
+                            #q0_sub.values.astype("float32"),
+                            q0_sub[["qd0", "vel0", "depth0"]].values.astype("float32"),  # initial q, v, d only (x0, k0 not passed)
                             qlat_sub.values.astype("float32"),
                             lake_segs,
                             waterbodies_df_sub.values,
@@ -1248,8 +1250,6 @@ def compute_nhd_routing_v02(
 
                 reaches_list_with_type = _build_reach_type_list(reach_list, wbodies_segs)
 
-                # qlat_sub = qlats.loc[common_segs].sort_index()
-                # q0_sub = q0.loc[common_segs].sort_index()
                 qlat_sub = qlats.loc[param_df_sub.index]
                 q0_sub = q0.loc[param_df_sub.index]
 
@@ -1317,7 +1317,8 @@ def compute_nhd_routing_v02(
                         param_df_sub.index.values.astype("int64"),
                         param_df_sub.columns.values,
                         param_df_sub.values,
-                        q0_sub.values.astype("float32"),
+                        #q0_sub.values.astype("float32"),
+                        q0_sub[["qd0", "vel0", "depth0"]].values.astype("float32"),  # initial q, v, d only (x0, k0 not passed)
                         qlat_sub.values.astype("float32"),
                         lake_segs,
                         waterbodies_df_sub.values,
@@ -1434,8 +1435,6 @@ def compute_nhd_routing_v02(
 
             reaches_list_with_type = _build_reach_type_list(reach_list, wbodies_segs)
 
-            # qlat_sub = qlats.loc[common_segs].sort_index()
-            # q0_sub = q0.loc[common_segs].sort_index()
             qlat_sub = qlats.loc[param_df_sub.index]
             q0_sub = q0.loc[param_df_sub.index]
 
@@ -1491,7 +1490,7 @@ def compute_nhd_routing_v02(
                 t0,
                 from_files,
                 )
-
+            
             results.append(
                 compute_func(
                     nts,
@@ -1502,7 +1501,8 @@ def compute_nhd_routing_v02(
                     param_df_sub.index.values.astype("int64"),
                     param_df_sub.columns.values,
                     param_df_sub.values,
-                    q0_sub.values.astype("float32"),
+                    #q0_sub.values.astype("float32"),
+                    q0_sub[["qd0", "vel0", "depth0"]].values.astype("float32"),  # initial q, v, d only (x0, k0 not passed)
                     qlat_sub.values.astype("float32"),
                     lake_segs,
                     waterbodies_df_sub.values,
@@ -1559,7 +1559,6 @@ def compute_nhd_routing_v02(
                     giuh_node=giuh_node
                 )
             )
-
 
     elif parallel_compute_method == "bmi":
         results = []
@@ -1620,9 +1619,6 @@ def compute_nhd_routing_v02(
 
             reaches_list_with_type = _build_reach_type_list(reach_list, wbodies_segs)
 
-            # qlat_sub = qlats.loc[common_segs].sort_index()
-            # q0_sub = q0.loc[common_segs].sort_index()
-
             qlat_sub = qlats.loc[param_df_sub.drop(offnetwork_upstreams).index]
             q0_sub = q0.loc[param_df_sub.index]
 
@@ -1678,7 +1674,8 @@ def compute_nhd_routing_v02(
                     param_df_sub.index.values.astype("int64"),
                     param_df_sub.columns.values,
                     param_df_sub.values,
-                    q0_sub.values.astype("float32"),
+                    #q0_sub.values.astype("float32"),
+                    q0_sub[["qd0", "vel0", "depth0"]].values.astype("float32"),  # initial q, v, d only (x0, k0 not passed)
                     qlat_sub.values.astype("float32"),
                     lake_segs,
                     waterbodies_df_sub.values,
@@ -1753,14 +1750,17 @@ def compute_diffusive_routing(
             if sum(x) > 0:
                 if j == 0:
                     trib_segs = i[0][x]
-                    trib_flow = i[1][x, ::3]
+                    #OLD: trib_flow = i[1][x, ::3]
+                    trib_flow = i[1][x, -3*int(nts)::3]  # last nts steps (MC results include t0) & junction_inflows expect flows from t0+dt,...
                 else:
                     if trib_segs is None:
                         trib_segs = i[0][x]
-                        trib_flow = i[1][x, ::3]
+                        #OLD: trib_flow = i[1][x, ::3]
+                        trib_flow = i[1][x, -3*int(nts)::3]  # last nts steps (MC results include t0)  & junction_inflows expect flows from t0+dt,...
                     else:
                         trib_segs = np.append(trib_segs, i[0][x])
-                        trib_flow = np.append(trib_flow, i[1][x, ::3], axis = 0)
+                        #OLD: trib_flow = np.append(trib_flow, i[1][x, ::3], axis = 0)
+                        trib_flow = np.append(trib_flow, i[1][x, -3*int(nts)::3], axis = 0)  # last nts steps (MC results include t0)  & junction_inflows expect flows from t0+dt,...
 
         # create DataFrame of junction inflow data
         junction_inflows = pd.DataFrame(data = trib_flow, index = trib_segs)
@@ -1849,7 +1849,8 @@ def compute_diffusive_routing(
 
         results_diffusive.append(
             (
-                rch_list[~x], dat_all[~x,3:], 0,
+                #OLD (flowveldepth values after t0; initial state at t0 excluded): rch_list[~x], dat_all[~x,3:], 0,
+                rch_list[~x], dat_all[~x,:], 0,   # keep t0 (first 3 columns), like the MC kernel
                 # place-holder for streamflow DA parameters
                 (np.asarray([]), np.asarray([]), np.asarray([])),
                 # place-holder for reservoir DA parameters

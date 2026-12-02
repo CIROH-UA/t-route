@@ -89,10 +89,7 @@ cdef void compute_reach_kernel(float qup, float quc, int nreach, const float[:,:
 
 
     for i in range(nreach):
-        if giuh:
-            qlat = 0.0
-        else:
-            qlat = input_buf[i, 0] # n x 1  
+        qlat = input_buf[i, 0] # n x 1  
         dt = input_buf[i, 1] # n x 1
         dx = input_buf[i, 2] # n x 1
         bw = input_buf[i, 3]
@@ -126,21 +123,16 @@ cdef void compute_reach_kernel(float qup, float quc, int nreach, const float[:,:
 
 #        output_buf[i, 0] = quc = out.qdc # this will ignore short TS assumption at seg-to-set scale?
         
-        if giuh:
-            out.qdc += input_buf[i, 0]  
-
         output_buf[i, 0] = out.qdc
         output_buf[i, 1] = out.velc
         output_buf[i, 2] = out.depthc
-        output_buf[i, 6] = out.C1
-        output_buf[i, 7] = out.C2
-        output_buf[i, 8] = out.C3
-        output_buf[i, 9] = out.C4
 
         if return_courant:
             output_buf[i, 3] = out.cn
-            output_buf[i, 4] = out.ck
-            output_buf[i, 5] = out.X
+
+        output_buf[i, 4] = out.ck
+        output_buf[i, 5] = out.X
+        output_buf[i, 6] = out.Km
 
         qup = qdp
 
@@ -264,11 +256,11 @@ cpdef object compute_network_structured(
         raise ValueError(f"data_values shape mismatch")
     #define and initialize the final output array, add one extra time step for initial conditions
     cdef int qvd_ts_w = 3  # There are 3 values per timestep (corresponding to 3 columns per timestep)
-    cdef int ccoef_ts_w = 4
-    cdef int courant_ts_w = 3
+    cdef int courant_ts_w = 1
+    cdef int mc_parameters_ts_w = 3
     cdef np.ndarray[float, ndim=3] flowveldepth_nd = np.zeros((data_idx.shape[0], nsteps+1, qvd_ts_w), dtype='float32')
-    cdef np.ndarray[float, ndim=3] ccoef_nd = np.zeros((data_idx.shape[0], nsteps+1, ccoef_ts_w), dtype='float32')
     cdef np.ndarray[float, ndim=3] courant_coefficient_nd = np.zeros((data_idx.shape[0], nsteps+1, courant_ts_w), dtype='float32')
+    cdef np.ndarray[float, ndim=3] mc_parameters_nd = np.zeros((data_idx.shape[0], nsteps+1, mc_parameters_ts_w), dtype='float32')
     #Make ndarrays from the mem views for convience of indexing...may be a better method
     cdef np.ndarray[float, ndim=2] data_array = np.asarray(data_values)
     cdef np.ndarray[float, ndim=2] init_array = np.asarray(initial_conditions)
@@ -296,27 +288,71 @@ cpdef object compute_network_structured(
     # list of reach objects to operate on
     cdef list reach_objects = []
     cdef list segment_objects
-
     cdef long sid
     cdef _MC_Segment segment
-    #pr.enable()
-    #Preprocess the raw reaches, creating MC_Reach/MC_Segments
-
+  
+    # --------------------------------------------------------------------------------------------------
+    # Build the routing objects for this call, one per reach, and set the initial state (t0) of each one.
+    #   reaches_wTypes : [(reach, reach_type), ...] for the reaches routed in this call
+    #                    reach      = list of segment IDs, upstream -> downstream
+    #                    reach_type = 1 for a reservoir (a single lake ID), 0 for a channel reach
+    #   reach_objects  : MC_Levelpool / MC_RFC (reservoir) or MC_Reach (channel), routed
+    #                    in this order in the time loop below
+    # Rows copied from upstream subnetworks (upstream_results) are NOT in reaches_wTypes; they are filled 
+    # further below and never routed here.
+    # --------------------------------------------------------------------------------------------------
     for reach, reach_type in reaches_wTypes:
+        # IDs of the segments that drain into the first (most upstream) segment of this reach
         upstream_reach = upstream_connections.get(reach[0], ())
+        
+        # their row numbers in data_idx / flowveldepth_nd (inflow is read from these rows)
         upstream_ids = binary_find(data_idx, upstream_reach)
-        #Check if reach_type is 1 for reservoir
+
+
         if (reach_type == 1):
+            # row number of the reservoir in flowveldepth_nd (one-element list)
             my_id = binary_find(data_idx, reach)
+            # row of this lake in wbody_parameters (waterbodies_df_sub.values); columns:
+            # 0 LkArea, 1 LkMxE, 2 OrificeA, 3 OrificeC, 4 OrificeE, 5 WeirC, 6 WeirE, 7 WeirL, 8 ifd, 9 qd0, 10 h0
             wbody_index = binary_find(lake_numbers_col,reach)[0]
-            #Reservoirs should be singleton list reaches, TODO enforce that here?
+  
+            # write initial reservoir flows to flowveldepth array flow at t0 = qd0 (outflow at the end of the previous 
+            # loop, or from the waterbody restart). Not used by the reservoir calculation itself: it is read at the first 
+            # time step (t0+dt) by the reach downstream of this reservoir as its previous-step inflow. Velocity and depth at t0 
+            # are not set (stay 0).
+            flowveldepth_nd[my_id, 0, 0] = wbody_parameters[wbody_index, 9] 
+            flowveldepth_nd[my_id, 0, 2] = wbody_parameters[wbody_index, 10]   # h0: water elevation from msl
 
-            # write initial reservoir flows to flowveldepth array
-            flowveldepth_nd[my_id, 0, 0] = wbody_parameters[wbody_index, 9] # TODO ref dataframe column label list, rather than hard-coded number
+            # Each reservoir object below receives the whole row wbody_parameters[wbody_index].
+            # Its starting water elevation (m above sea level) is h0 = column 10 (args[10]);
+            # if h0 < -9e8 (cold start) it is computed as OrificeE + (LkMxE - OrificeE) * ifd.
+            # This is the reservoir state carried from loop to loop.
 
-            #Check if reservoir_type is not specified, then initialize default Level Pool reservoir
+            # How h0 is used in the reservoir routing:
+            #  1) Initialization (here, once per call)
+            #     MC_Levelpool.__init__ (levelpool.pyx)   : water_elevation = args[10] (= h0)
+            #     -> init_levelpool_reach (levelpool_structs.c): reach.lp.water_elevation = h0
+            #        (or the ifd formula above on a cold start)
+            #     -> init_lp (bind_lp.f90) -> levelpool_init : Fortran state%water_elevation = h0
+            #  2) Each time step (time loop below, reservoir branch)
+            #     run_lp_c(r, upstream_flows, 0.0, routing_period, &reservoir_outflow,
+            #              &reservoir_water_elevation)
+            #     -> route() -> run_lp(..., &reach.lp.water_elevation, ...)
+            #     -> LEVELPOOL_PHYSICS (module_levelpool.F), with H = current water elevation
+            #        (h0 at the first step):
+            #        - outflow from H: orifice  oc*oa*sqrt(2g(H - OrificeE))   if H > OrificeE
+            #                          weir     wc*wl*(H - WeirE)**1.5        if H > WeirE
+            #                          overtop  extra weir term                if H > LkMxE
+            #        - storage update: H = H + dh, dh from (inflow - outflow) / (LkArea*1e6) * dt
+            #          (3rd-order Runge-Kutta; vertical walls, no reservoir bottom)
+            #     -> new H is stored back in reach.lp.water_elevation and returned as
+            #        reservoir_water_elevation; it is H for the next time step and is written to
+            #        flowveldepth[r.id, timestep, 2]
+            #  3) Reservoir DA (hybrid types 2, 3 and RFC type 4 when not from files) reads r.reach.lp.water_elevation as
+            #     initial_water_elevation and may replace it (update_lp_c -> assimilate_water_elevation).
+            #  4) After the call, the last H goes to network.q0 (depth0) and then to
+            #     waterbody_df h0 (update_waterbody_water_elevation) for the next loop.            
             if (not reservoir_type_specified):
-
                 # Initialize levelpool reservoir object
                 lp_obj =  MC_Levelpool(
                     my_id[0],                        # index position of waterbody reach  
@@ -348,7 +384,7 @@ cpdef object compute_network_structured(
                     #If reservoir_type is 4, then initialize RFC forecast reservoir
                     elif (reservoir_types[wbody_index][0] == 4 or reservoir_types[wbody_index][0] == 5):
                         
-                        # Initialize rfc reservoir object
+                        # Initialize rfc reservoir object (also starts from h0 = args[10])
                         rfc_obj = MC_RFC(
                             my_id[0], 
                             lake_numbers_col[wbody_index],
@@ -363,7 +399,8 @@ cpdef object compute_network_structured(
                         reach_objects.append(rfc_obj)
                 
                 else:
-                    # Initialize levelpool reservoir object
+                    # Not from files (BMI): every reservoir starts as a levelpool object;
+                    # DA types are handled in the time loop
                     lp_obj =  MC_Levelpool(
                         my_id[0],                        # index position of waterbody reach  
                         lake_numbers_col[wbody_index],   # lake number 
@@ -374,8 +411,10 @@ cpdef object compute_network_structured(
                     reach_objects.append(lp_obj)
 
         else:
+            # channel reach: row numbers of its segments in flowveldepth_nd
             segment_ids = binary_find(data_idx, reach)
-            #Set the initial condtions before running loop
+           
+            # q, v, d at t0 <- init_array columns qd0, vel0, depth0 (q0 subset passed from compute.py)
             flowveldepth_nd[segment_ids, 0] = init_array[segment_ids]
             segment_objects = []
             #Find the max reach size, used to create buffer for compute_reach_kernel
@@ -383,15 +422,24 @@ cpdef object compute_network_structured(
                 max_buff_size=len(segment_ids)
 
             for sid in segment_ids:
-                #Initialize parameters  from the data_array, and set the initial initial_conditions
-                #These aren't actually used (the initial contions) in the kernel as they are extracted from the
-                #flowdepthvel array, but they could be used I suppose.  Note that velp isn't used anywhere, so
-                #it is inialized to 0.0
+                # Create the segment object: channel parameters from data_array (dt, dx, bw, tw, twcc, n, ncc, cs, s0) plus 
+                # initial conditions qdp = qd0, velp = 0.0, depthp = depth0 (init_array columns 0 and 2).
+                # The initial conditions stored here (segment.qdp, segment.velp, segment.depthp) are never read during routing. 
+                # In the time loop the kernel input buffer takes only the channel parameters from the segment; the previous-step 
+                # values come from flowveldepth instead:
+                #   buf_view[_i, 10] = flowveldepth[segment.id, timestep-1, 0]   # qdp
+                #   buf_view[_i, 11] = 0.0                                        # velp
+                #   buf_view[_i, 12] = flowveldepth[segment.id, timestep-1, 2]   # depthp
+                # At the first time step these read t0, which is set from the same init_array above 
+                # (flowveldepth_nd[segment_ids, 0] = init_array[segment_ids]), so qd0 and
+                # depth0 still drive the first step, just not through this object.
+                # In the Fortran kernel velp is not used (velc = velp is commented out), so it is set to 0.0; depthp is used as 
+                # the starting guess for the depth iteration (depthc = max(depthp, 0)).
                 segment_objects.append(
                 MC_Segment(sid, *data_array[sid, scols], init_array[sid, 0], 0.0, init_array[sid, 2])
             )
+            # MC_Reach holds the segments plus the rows of the segments upstream of the reach
             reach_objects.append(
-                #tuple of MC_Reach and reach_type
                 MC_Reach(segment_objects, array('l',upstream_ids))
                 )
 
@@ -408,22 +456,21 @@ cpdef object compute_network_structured(
     lastobs_times = np.full(gages_size, NAN, dtype="float32")
     lastobs_values = np.full(gages_size, NAN, dtype="float32")
     if gages_size:
-        # if da_check_gage > 0:
-        #     print(f"gage_i     usgs_positions[gage_i]  usgs_positions_reach[gage_i]  usgs_positions_gage[gage_i]   list(usgs_positions)")
         for gage_i in range(gages_size):
             lastobs_values[gage_i] = lastobs_values_init[gage_i]
             lastobs_times[gage_i] = time_since_lastobs_init[gage_i]
             reach_has_gage[usgs_positions_reach[gage_i]] = usgs_positions_gage[gage_i]
-            # if da_check_gage > 0:
-            #     print(f"{gage_i} {usgs_positions[gage_i]} {usgs_positions_reach[gage_i]} {usgs_positions_gage[gage_i]} {list(usgs_positions)}")
-
+          
     if gages_size and gage_maxtimestep > 0:
         for gage_i in range(gages_size):
             usgs_position_i = usgs_positions[gage_i]
+            
             # Handle the instance where there are no values, only gage positions
             # TODO: Compare performance with math.isnan (imported for nogil...)
             if not np.isnan(usgs_values[gage_i, 0]):
+                nudge[gage_i, 0] = usgs_values[gage_i, 0] - flowveldepth_nd[usgs_position_i, 0, 0]
                 flowveldepth_nd[usgs_position_i, 0, 0] = usgs_values[gage_i, 0]
+                
 
     
     #---------------------------------------------------------------------------------------------
@@ -472,17 +519,48 @@ cpdef object compute_network_structured(
     cdef dict tmp
     cdef int idx
     cdef float val
+    cdef int t_offset
 
+    # -----------------------------------------------------------------------------------------------------------------
+    # Fill in results from upstream subnetworks (by-subnetwork-jit and by-subnetwork-jit-clustered only; 
+    # empty in serial / by-network mode).
+    # 
+    # The network is split into subnetworks that are routed from upstream to  downstream. At each boundary, 
+    # the outlet segment (tailwater) of an upstream subnetwork is routed in the upstream call, and is also added to 
+    # this (downstream) call as an extra row so that the downstream reach can read its flow as inflow. That extra row is 
+    # NOT routed here: its q, v, d time series is copied from the upstream call's results.
+    #
+    # upstream_results = {upstream outlet ID: {
+    #     "results":        its row of r[1] from the upstream call,
+    #                       flat [q(t0), v(t0), d(t0), q(t1), v(t1), d(t1), ...],
+    #     "position_index": its row number in THIS call's arrays (data_idx)}}
+    # -----------------------------------------------------------------------------------------------------------------
     for upstream_tw_id in upstream_results:
         tmp = upstream_results[upstream_tw_id]
+        # row of flowveldepth_nd that holds this upstream outlet
         fill_index = tmp["position_index"]
+        
+        # mark the row as copied (not computed here) so it is left out of the
+        # results this call returns; the upstream call already returned it
         fill_index_mask[fill_index] = False
+        
+        # upstream results include t0 (nsteps+1 time steps) when they come from this
+        # kernel; results without t0 (nsteps time steps) are shifted by one step
+        # t_offset = 1 when results without t0 while t_offset=0 with t0 values
+        t_offset = 0 if len(tmp["results"]) == (nsteps + 1) * qvd_ts_w else 1
+        
+        # copy the flat list into the row: idx//3 = time step, idx%3 = variable (0 q, 1 v, 2 d)
         for idx, val in enumerate(tmp["results"]):
-            flowveldepth_nd[fill_index, (idx//qvd_ts_w) + 1, idx%qvd_ts_w] = val
+            #OLD (values after t0; initial state at t0 excluded): flowveldepth_nd[fill_index, (idx//qvd_ts_w) + 1, idx%qvd_ts_w] = val
+            flowveldepth_nd[fill_index, (idx//qvd_ts_w) + t_offset, idx%qvd_ts_w] = val            
+           
             if data_idx[fill_index]  in lake_numbers_col:
+                # upstream outlet is a reservoir: flow at t0 = qd0 (column 9) of its
+                # row in the waterbody table; velocity and depth at t0 are not set
                 res_idx = binary_find(lake_numbers_col, [data_idx[fill_index]])
                 flowveldepth_nd[fill_index, 0, 0] = wbody_parameters[res_idx, 9] # TODO ref dataframe column label
             else:
+                # upstream outlet is a channel segment: flow and depth at t0 from init_array columns: qd0, vel0, depth0
                 flowveldepth_nd[fill_index, 0, 0] = init_array[fill_index, 0] # initial flow condition
                 flowveldepth_nd[fill_index, 0, 2] = init_array[fill_index, 2] # initial depth condition
 
@@ -502,11 +580,21 @@ cpdef object compute_network_structured(
     cdef _Reach* r
     #create a memory view of the ndarray
     cdef float[:,:,::1] flowveldepth = flowveldepth_nd
-    cdef float[:,:,::1] ccoef = ccoef_nd
     cdef float[:,:,::1] courant_coefficient = courant_coefficient_nd
+    cdef float[:,:,::1] mc_parameters = mc_parameters_nd
     cdef np.ndarray[float, ndim=3] upstream_array = np.empty((data_idx.shape[0], nsteps+1, 1), dtype='float32')
     cdef float reservoir_outflow, reservoir_water_elevation
     cdef int id = 0
+
+    # ------------------------------------------------------------------
+    # DEBUG: save flowveldepth (all time steps, t0 ... nsteps) to a CSV file
+    #   debug_csv_fvd      : True = write the CSV at the end of this function
+    #   debug_flowpath_ids : flowpath IDs to keep (data_idx values);
+    #                        empty set() = keep every segment
+    # ------------------------------------------------------------------
+    cdef bint debug_csv_fvd = False
+    debug_flowpath_ids = {}    
+    debug_gage_rows = []   # one row per gage per time step (nudging details)
     
     while timestep < nsteps+1:
         for i in range(num_reaches):
@@ -725,14 +813,14 @@ cpdef object compute_network_structured(
                     # populate flowveldepth array with levelpool or hybrid DA results 
                     flowveldepth[r.id, timestep, 0] = reservoir_outflow
                     flowveldepth[r.id, timestep, 1] = 0.0
-                    flowveldepth[r.id, timestep, 2] = reservoir_water_elevation
+                    flowveldepth[r.id, timestep, 2] = reservoir_water_elevation # water elevation instead of depth for a reservoir
                     upstream_array[r.id, timestep, 0] = upstream_flows
 
             elif r.type == compute_type.RESERVOIR_RFC:
                 run_rfc_c(r, upstream_flows, 0.0, routing_period, &reservoir_outflow, &reservoir_water_elevation)
                 flowveldepth[r.id, timestep, 0] = reservoir_outflow
                 flowveldepth[r.id, timestep, 1] = 0.0
-                flowveldepth[r.id, timestep, 2] = reservoir_water_elevation
+                flowveldepth[r.id, timestep, 2] = reservoir_water_elevation # water elevation instead of depth for a reservoir
                 upstream_array[r.id, timestep, 0] = upstream_flows
             
             else:
@@ -751,9 +839,8 @@ cpdef object compute_network_structured(
                     buf_view[_i, 9] = segment.s0
                     buf_view[_i, 10] = flowveldepth[segment.id, timestep-1, 0]
                     buf_view[_i, 11] = 0.0 #flowveldepth[segment.id, timestep-1, 1]
-                    buf_view[_i, 12] = flowveldepth[segment.id, timestep-1, 2]
-                
-
+                    buf_view[_i, 12] = flowveldepth[segment.id, timestep-1, 2]                  
+                   
                 compute_reach_kernel(previous_upstream_flows, upstream_flows,
                                      r.reach.mc_reach.num_segments, buf_view,
                                      out_buf,
@@ -768,14 +855,12 @@ cpdef object compute_network_structured(
                         printf("segment.id: %d\t", usgs_positions[reach_has_gage[i]])
                     flowveldepth[segment.id, timestep, 1] = out_buf[_i, 1]
                     flowveldepth[segment.id, timestep, 2] = out_buf[_i, 2]
+                 
                     if return_courant:
                         courant_coefficient[segment.id, timestep, 0] = out_buf[_i, 3]
-                        courant_coefficient[segment.id, timestep, 1] = out_buf[_i, 4]
-                        courant_coefficient[segment.id, timestep, 2] = out_buf[_i, 5]
-                    ccoef[segment.id, timestep, 0] = out_buf[_i, 6]
-                    ccoef[segment.id, timestep, 1] = out_buf[_i, 7]
-                    ccoef[segment.id, timestep, 2] = out_buf[_i, 8]
-                    ccoef[segment.id, timestep, 3] = out_buf[_i, 9]
+                    mc_parameters[segment.id, timestep, 0] = out_buf[_i, 4]
+                    mc_parameters[segment.id, timestep, 1] = out_buf[_i, 5]
+                    mc_parameters[segment.id, timestep, 2] = out_buf[_i, 6]
 
             # For each reach,
             # at the end of flow calculation, Check if there is something to assimilate
@@ -793,6 +878,7 @@ cpdef object compute_network_structured(
             # exactly one gage which is relevant for the reach ...
                 gage_i = reach_has_gage[i]
                 usgs_position_i = usgs_positions[gage_i]
+              
                 da_buf = simple_da(
                     timestep,
                     routing_period,
@@ -804,6 +890,7 @@ cpdef object compute_network_structured(
                     lastobs_values[gage_i],
                     gage_i == da_check_gage,
                 )
+               
                 if gage_i == da_check_gage:
                     printf("ts: %d\t", timestep)
                     printf("gmxt: %d\t", gage_maxtimestep)
@@ -812,6 +899,21 @@ cpdef object compute_network_structured(
                     printf("exp_gage_val: %g\t", 
                     NAN if timestep >= gage_maxtimestep else usgs_values[gage_i,timestep],)
 
+                # DEBUG: nudging details for this gage and time step (before overwriting the flow)
+                if debug_csv_fvd:
+                    debug_gage_rows.append((
+                        timestep,
+                        gage_i,                                   # row in usgs_df_sub / usgs_values
+                        usgs_position_i,                          # row in data_idx (= usgs_positions[gage_i])
+                        data_idx[usgs_position_i],                # link id = usgs_df_sub.index[gage_i]
+                        NAN if timestep >= gage_maxtimestep else usgs_values[gage_i, timestep],   # observation
+                        flowveldepth[usgs_position_i, timestep, 0],                                # model flow before nudging
+                        da_buf[0],                                # replacement (nudged) flow
+                        da_buf[1],                                # nudge = replacement - model
+                        da_buf[2],                                # time of last observation (s)
+                        da_buf[3],                                # last observation value
+                    ))
+ 
                 flowveldepth[usgs_position_i, timestep, 0] = da_buf[0]
 
                 if gage_i == da_check_gage:
@@ -831,13 +933,55 @@ cpdef object compute_network_structured(
     #pr.print_stats(sort='time')
     #IMPORTANT, free the dynamic array created
     free(reach_structs)
-    #slice off the initial condition timestep and return
-    output = np.asarray(flowveldepth[:,1:,:], dtype='float32')
-    output_ccoef = np.asarray(ccoef[:,1:,:], dtype='float32')
-    output_courant_coefficient = np.asarray(courant_coefficient[:,1:,:], dtype='float32')
+
+    # DEBUG: whole flowveldepth array (segments x time steps 0 ... nsteps) to CSV
+    if debug_csv_fvd:
+        import os
+        import pandas as pd
+        _fvd = np.asarray(flowveldepth_nd)                       # rows x (nsteps+1) x 3
+        _nrow, _nts1 = _fvd.shape[0], _fvd.shape[1]
+        _mcp = np.asarray(mc_parameters_nd)                      # rows x (nsteps+1) x 3: ck, X, Km (0 at t0)
+        # gage_i of each row (-1 = no gage); link id of a gage = data_idx[usgs_positions[gage_i]]
+        _row_gage = np.full(_nrow, -1, dtype=np.int64)
+        for _g in range(usgs_positions.shape[0]):
+            _row_gage[usgs_positions[_g]] = _g
+        _df = pd.DataFrame({
+            "segment.id":         np.repeat(np.arange(_nrow), _nts1),
+            "flowpath_id": np.repeat(np.asarray(data_idx), _nts1),
+            "gage_i":      np.repeat(_row_gage, _nts1),
+            "timestep":    np.tile(np.arange(_nts1), _nrow),      # 0 = t0
+            "q":           _fvd[:, :, 0].ravel(),
+            "v":           _fvd[:, :, 1].ravel(),
+            "d":           _fvd[:, :, 2].ravel(),
+            "ck":          _mcp[:, :, 0].ravel(),
+            "X":           _mcp[:, :, 1].ravel(),
+            "Km":          _mcp[:, :, 2].ravel(),
+        })
+        if debug_flowpath_ids:
+            _df = _df[_df.flowpath_id.isin(debug_flowpath_ids)]
+        _outdir = "/home/dongha.kim/github/ciroh-troute/test/Texas/output"   # where the debug CSVs go
+        os.makedirs(_outdir, exist_ok=True)                                  # create it if missing
+        _tag = f"pid{os.getpid()}_first{data_idx[0]}"
+        _df.to_csv(os.path.join(_outdir, f"fvd_debug_{_tag}.csv"), index=False)
+ 
+        # nudging details, one row per gage per time step
+        if debug_gage_rows:
+            pd.DataFrame(debug_gage_rows, columns=[
+                "timestep", "gage_i", "usgs_position", "link_id",
+                "obs", "q_model_before", "q_nudged", "nudge",
+                "lastobs_time_s", "lastobs_value",
+            ]).to_csv(os.path.join(_outdir, f"gage_debug_{_tag}.csv"), index=False)   
+    
+    #slice off the initial condition timestep and return: flow/vel/depth & mc paras at t0+dt, …, t0+nsteps·dt
+    #output = np.asarray(flowveldepth[:,1:,:], dtype='float32')    
+    output_mc_parameters = np.asarray(mc_parameters[:,1:,:], dtype='float32')
+
+    #Include initial conditions of flow/velocity/depth & mc_paras (mc_paras set to zero or from restart files) at t0, t0+dt, …, t0+nsteps·dt
+    output = np.asarray(flowveldepth[:,:,:], dtype='float32')
+
     #do the same for the upstream_array
     output_upstream = np.asarray(upstream_array[:,1:,:], dtype='float32')
-    #return np.asarray(data_idx, dtype=np.intp), np.asarray(flowveldepth.base.reshape(flowveldepth.shape[0], -1), dtype='float32')
+
     return (
         np.asarray(data_idx, dtype=np.intp)[fill_index_mask], 
         output.reshape(output.shape[0], -1)[fill_index_mask], 
@@ -860,7 +1004,8 @@ cpdef object compute_network_structured(
             usace_prev_persistence_index, 
             usace_persistence_update_time-((timestep-1)*dt)
         ), 
-        output_upstream.reshape(output.shape[0], -1)[fill_index_mask], 
+        #output_upstream.reshape(output.shape[0], -1)[fill_index_mask], 
+        output_upstream.reshape(output_upstream.shape[0], -1)[fill_index_mask], 
         (
             rfc_idx, rfc_update_time-((timestep-1)*dt), 
             rfc_timeseries_idx
@@ -872,6 +1017,5 @@ cpdef object compute_network_structured(
             gl_prev_assim_timestamp,
             gl_update_time
         ),
-        output_ccoef.reshape(output_ccoef.shape[0], -1)[fill_index_mask],
-        output_courant_coefficient.reshape(output_courant_coefficient.shape[0], -1)[fill_index_mask]
+        output_mc_parameters.reshape(output_mc_parameters.shape[0], -1)[fill_index_mask]
     )

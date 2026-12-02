@@ -1796,7 +1796,10 @@ def new_lastobs(run_results, time_increment):
     --------
     - lastobs_df (DataFrame): Last gage observations data for DA
     """
-
+    #FutureWarning: The behavior of array concatenation with empty entries is deprecated. 
+    # In a future version, this will no longer exclude empty items when determining 
+    # the result dtype. To retain the old behavior, exclude the empty entries before 
+    # the concat operation.
     df = pd.concat(
         [
             pd.DataFrame(
@@ -1809,6 +1812,28 @@ def new_lastobs(run_results, time_increment):
         ],
         copy=False,
     )
+
+   # future fix:
+    '''    
+    frames = [
+        pd.DataFrame(
+            # TODO: Add time_increment (or subtract?) from time_since_lastobs
+            np.array([rr[3][1], rr[3][2]]).T,
+            index=rr[3][0],
+            columns=["time_since_lastobs", "lastobs_discharge"]
+        ).astype({"time_since_lastobs": np.float32, "lastobs_discharge": np.float32})
+        for rr in run_results
+        if len(rr[3][0]) > 0          # skip subnetworks with no gages
+    ]
+
+    if frames:
+        df = pd.concat(frames, copy=False)
+    else:
+        # no gages anywhere: empty frame with the same columns and dtypes
+        df = pd.DataFrame(
+            columns=["time_since_lastobs", "lastobs_discharge"]
+        ).astype({"time_since_lastobs": np.float32, "lastobs_discharge": np.float32})
+    '''
     df["time_since_lastobs"] = df["time_since_lastobs"] - time_increment
 
     return df

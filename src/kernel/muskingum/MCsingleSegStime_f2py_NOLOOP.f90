@@ -6,7 +6,7 @@ module muskingcunge_module
 contains
 
 subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
-    n, ncc, cs, s0, velp, depthp, qdc, velc, depthc, ck, cn, X, C1, C2, C3, C4)
+    n, ncc, cs, s0, velp, depthp, qdc, velc, depthc, ck, cn, X, Km)
 
     !* exactly follows SUBMUSKINGCUNGE in NWM:
     !* 1) qup and quc for a reach in upstream limit take zero values all the time
@@ -22,23 +22,15 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
     real(prec), intent(in) :: velp
     real(prec), intent(in) :: depthp
     real(prec), intent(out) :: qdc, velc, depthc
-    real(prec), intent(out) :: ck, cn, X
-    real(prec), intent(out) :: C1, C2, C3, C4
+    real(prec), intent(out) :: ck, cn, X, Km
+    real(prec) :: C1, C2, C3, C4
     real(prec) :: z
     real(prec) :: bfd
-
-    !Uncomment next line for old initialization
-    !real(prec) :: WPC, AREAC
-
     integer :: iter
     integer :: maxiter, tries
     real(prec) :: mindepth, aerror, rerror
     real(prec) :: R, twl, h_1, h, h_0, Qj, Qj_0
-
-    ! qdc = 0.0
-    ! velc = velp
-    ! depthc = depthp
-
+    
     !* parameters of Secant method
     maxiter  = 100
     mindepth = 0.01_prec
@@ -46,6 +38,8 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
     aerror = 0.01_prec
     rerror = 1.0_prec
     tries = 0
+    Km = dt
+    X = 0.5_prec
     C1 = 0.0_prec
     C2 = 0.0_prec
     C3 = 0.0_prec
@@ -65,7 +59,6 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
         bfd =  (tw - bw)/(2.0_prec*z)  !bankfull depth (m)
     endif
 
-    !print *, bfd
     if (n .le. 0.0_prec .or. s0 .le. 0.0_prec .or. z .le. 0.0_prec .or. bw .le. 0.0_prec) then
         !print*, "Error in channel coefficients -> Muskingum cunge", n, s0, z, bw
         !call hydro_stop("In MUSKINGCUNGE() - Error in channel coefficients")
@@ -79,29 +72,19 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
         .or. qdp .gt. 0.0_prec .or. qdc .gt. 0.0_prec) then  !only solve if there's water to flux
 110 continue
 
-        !Uncomment next two lines for old initialization
-        !WPC = 0.0_prec
-        !AREAC = 0.0_prec
-
+        Qj_0 = 0.0_prec
         iter = 0
 
         do while (rerror .gt. 0.01_prec .and. aerror .ge. mindepth .and. iter .le. maxiter)
 
-            !Uncomment next four lines for old initialization
-            !call secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
-            !    qdp, ql, qup, quc, h_0, 1, WPC, Qj_0, C1, C2, C3, C4)
-            !call secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
-            !    qdp, ql, qup, quc, h, 2, WPC, Qj, C1, C2, C3, C4)
-
-            !Uncomment next four lines for new initialization
             call secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
-                qdp, ql, qup, quc, h_0, 1, Qj_0, C1, C2, C3, C4, X)
-            call secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
-                qdp, ql, qup, quc, h, 2, Qj, C1, C2, C3, C4, X)
+                qdp, ql, qup, quc, h_0, 1, Qj_0, C1, C2, C3, C4, X, Km)
 
+            call secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
+                qdp, ql, qup, quc, h, 2, Qj, C1, C2, C3, C4, X, Km)
+            
             if(Qj_0-Qj .ne. 0.0_prec) then
                 h_1 = h - ((Qj * (h_0 - h))/(Qj_0 - Qj)) !update h, 3rd estimate
-
                 if(h_1 .lt. 0.0_prec) then
                     h_1 = h
                 endif
@@ -120,8 +103,7 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
             h_0  = max(0.0_prec,h)
             h    = max(0.0_prec,h_1)
             iter = iter + 1
-                        !write(41,"(3i5,2x,8f15.4)") k, i, iter, dmy1, Qj_0, dmy2, Qj, h_0, h, rerror, aerror
-                        !write(42,*) k, i, iter, dmy1, Qj_0, dmy2, Qj, h_0, h, rerror, aerror
+   
             if( h .lt. mindepth) then  ! exit loop if depth is very small
                 goto 111
             endif
@@ -154,15 +136,11 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
         if(((C1*qup)+(C2*quc)+(C3*qdp) + C4) .lt. 0.0_prec) then
             if( (C4 .lt. 0.0_prec) .and. (abs(C4) .gt. (C1*qup)+(C2*quc)+(C3*qdp)) )  then ! channel loss greater than water in chan
                 qdc = 0.0_prec
-                !qdc = -111.1
             else
                 qdc = MAX( ( (C1*qup)+(C2*quc) + C4),((C1*qup)+(C3*qdp) + C4) )
-                !qdc = -222.2
             endif
         else
             qdc = ((C1*qup)+(C2*quc)+(C3*qdp) + C4) !-- pg 295 Bedient huber
-            !write(*,*)"C1", C1, "qup", qup, "C2", C2, "quc", quc, "C3", C3, "qdp", qdp, "C4", C4
-            !qdc = -333.3
         endif
 
         call hydraulic_geometry(h, bfd, bw, twcc, z, twl, R)
@@ -173,20 +151,19 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
         R = (h*(bw + twl) / 2.0_prec) / (bw + 2.0_prec*(((twl - bw) / 2.0_prec)**2.0_prec + h**2.0_prec)**0.5_prec)
         velc = (1.0_prec/n) * (R **(2.0_prec/3.0_prec)) * sqrt(s0)  !*average velocity in m/s
         depthc = h
+
+        !Optional: compute Courant number (cn) for numerical stability diagnostics
+        call courant(h, bfd, bw, twcc, ncc, s0, n, z, dx, dt, ck, cn)
+
     else   !*no flow to route
         qdc = 0.0_prec
         cn = 0.0_prec
         ck = 0.0_prec
-        !qdc = -444.4
         velc = 0.0_prec
         depthc = 0.0_prec
+        Km = dt            ! same as secant2_h when Ck = 0
+        X  = 0.5_prec      ! same as secant2_h when Ck = 0
     end if !*if(ql .gt. 0.0 .or. ...
-
-    ! *************************************************************
-    ! call courant subroutine here
-    ! *************************************************************
-    call courant(h, bfd, bw, twcc, ncc, s0, n, z, dx, dt, ck, cn)
-    !print*, "deep down", depthc
 
 end subroutine muskingcungenwm
 
@@ -201,7 +178,7 @@ end subroutine muskingcungenwm
 
 !Uncomment this function signature for new initialization
 subroutine secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
-    qdp, ql, qup, quc, h, interval, Qj, C1, C2, C3, C4, X)
+    qdp, ql, qup, quc, h, interval, Qj, C1, C2, C3, C4, X, Km)
 
     implicit none
 
@@ -209,11 +186,11 @@ subroutine secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
     real(prec), intent(in) :: dt, dx
     real(prec), intent(in) :: qdp, ql, qup, quc
     real(prec), intent(in) :: h
-    real(prec), intent(out) :: Qj, C1, C2, C3, C4, X
+    real(prec), intent(out) :: Qj, C1, C2, C3, C4, X, Km
     integer,    intent(in) :: interval
 
     real(prec) :: twl, AREA, WP, R
-    real(prec) :: Ck, Cn, Km, D
+    real(prec) :: Ck, Cn, D
     integer    :: upper_interval, lower_interval
 
     !Uncomment for old initialization
@@ -225,9 +202,6 @@ subroutine secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
     twl = 0.0_prec
     WP = 0.0_prec
 
-    !Uncomment next line for old initialization
-    !AREA = 0.0_prec
-    !Uncomment next two lines for new initialization
     WPC = 0.0_prec
     AREA = 0.0_prec
     AREAC = 0.0_prec
@@ -283,28 +257,27 @@ subroutine secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
     if( (h .gt. bfd) .and. (twcc .gt. 0.0_prec) .and. (ncc .gt. 0.0_prec) .and. (Ck .gt. 0.0_prec) ) then !water outside of defined channel
         !H0
         if (interval .eq. upper_interval) then
-            X = min(0.5_prec,max(0.0_prec,0.5_prec*(1.0_prec-(Qj/(2.0_prec*twcc*s0*Ck*dx)))))
+            X = min(0.5_prec,max(0.0_prec,0.5_prec*(1.0_prec-(Qj/(twcc*s0*Ck*dx)))))
         endif
         if (interval .eq. lower_interval) then
         !H
-            X = min(0.5_prec,max(0.25_prec,0.5_prec*(1.0_prec-(((C1*qup)+(C2*quc)+(C3*qdp) + C4)/(2.0_prec*twcc*s0*Ck*dx)))))
+            X = min(0.5_prec,max(0.25_prec,0.5_prec*(1.0_prec-(((C1*qup)+(C2*quc)+(C3*qdp) + C4)/(twcc*s0*Ck*dx)))))
         endif
     else
         if(Ck .gt. 0.0_prec) then
             !H0
             if (interval .eq. upper_interval) then
-                X = min(0.5_prec,max(0.0_prec,0.5_prec*(1.0_prec-(Qj/(2.0_prec*twl*s0*Ck*dx)))))
+                X = min(0.5_prec,max(0.0_prec,0.5_prec*(1.0_prec-(Qj/(twl*s0*Ck*dx)))))
             endif
             !H
             if (interval .eq. lower_interval) then
-                X = min(0.5_prec,max(0.25_prec,0.5_prec*(1.0_prec-(((C1*qup)+(C2*quc)+(C3*qdp) + C4)/(2.0_prec*twl*s0*Ck*dx)))))
+                X = min(0.5_prec,max(0.25_prec,0.5_prec*(1.0_prec-(((C1*qup)+(C2*quc)+(C3*qdp) + C4)/(twl*s0*Ck*dx)))))
             endif
         else
             X = 0.5_prec
         endif
     endif
 
-    !write(45,"(3i5,2x,4f10.3)") gk, gi, idx, h, Ck, Km, X
     D = (Km*(1.0_prec - X) + dt/2.0_prec)              !--seconds
     if(D .eq. 0.0_prec) then
         !print *, "FATAL ERROR: D is 0 in MUSKINGCUNGE", Km, X, dt,D
@@ -337,7 +310,6 @@ subroutine secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
     endif
 
 end subroutine secant2_h
-
 
 !**---------------------------------------------------**!
 !*                                                     *!
@@ -447,6 +419,5 @@ subroutine hydraulic_geometry(h, bfd, bw, twcc, z, &
     endif
 
 end subroutine hydraulic_geometry
-
 
 end module muskingcunge_module

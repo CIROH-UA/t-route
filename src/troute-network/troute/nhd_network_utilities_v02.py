@@ -233,14 +233,23 @@ def build_channel_initial_state(
     elif hyfeature_channel_restart_file:
         # FIXME: fix this cold start when acutal restart file for hyfeature network rolls in.
         q0 = pd.DataFrame(
-            0, index=segment_index, columns=["qu0", "qd0", "h0"], dtype="float32",
+            #0, index=segment_index, columns=["qu0", "qd0", "h0"], dtype="float32",
+            0, index=segment_index, columns=["qd0", "vel0", "depth0", "x0", "k0"], dtype="float32",
         )
     else:
         # Set cold initial state
         # assume to be zero
         # 0, index=connections.keys(), columns=["qu0", "qd0", "h0",], dtype="float32"
         q0 = pd.DataFrame(
-            0, index=segment_index, columns=["qu0", "qd0", "h0"], dtype="float32",
+            #0, index=segment_index, columns=["qu0", "qd0", "h0"], dtype="float32",
+            0, index=segment_index, columns=["qd0", "vel0", "depth0", "x0", "k0"], dtype="float32",
+        )
+
+    # restart files gave qu0, qd0, h0 -> now convert to qd0, vel0, depth0, x0, k0
+    if "h0" in q0.columns:
+        q0 = pd.DataFrame(
+            {"qd0": q0["qd0"], "vel0": 0.0, "depth0": q0["h0"], "x0": 0.0, "k0": 0.0},
+            index=q0.index, dtype="float32",
         )
 
     # TODO: If needed for performance improvement consider filtering mask file on read.

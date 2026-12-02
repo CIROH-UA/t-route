@@ -13,6 +13,8 @@ else
 F90FLAGS = $(F90FLAGSGFORTRAN)
 endif
 
+# where 'make install' copies the objects and where the reach extension is built
+FASTREACH := ../../../src/troute-routing/troute/routing/fast_reach
 
 .PHONY: reach all install
 all: reach 
@@ -39,3 +41,6 @@ install:
 
 clean:
 	rm -f *.o *.mod
+	rm -f $(FASTREACH)/mc_single_seg.o $(FASTREACH)/pymc_single_seg.o
+	rm -f $(FASTREACH)/reach*.so
+	rm -f $(FASTREACH)/reach.c

@@ -93,7 +93,8 @@ def _parquet_output_format_converter(df, start_datetime, dt, configuration, pref
     for i in range(num_time_variables):
         start_idx = i * num_locations
         end_idx = start_idx + num_locations
-        value_time[start_idx:end_idx] = start_datetime + pd.to_timedelta((timesteps[i] + 1) * dt, unit='s')
+        #OLD (flowveldepth values after t0; initial state at t0 excluded): value_time[start_idx:end_idx] = start_datetime + pd.to_timedelta((timesteps[i] + 1) * dt, unit='s')
+        value_time[start_idx:end_idx] = start_datetime + pd.to_timedelta(timesteps[i] * dt, unit='s')   # time step 0 = t0
         variable_name = variable_to_name_map[variables[i]]
         unit = variable_to_units_map[variable_name]
         variable_names[start_idx:end_idx] = variable_name
@@ -196,7 +197,7 @@ def nwm_output_generator(
         results[i] = list(results[i])
         results[i][4] = None
         results[i][5] = None
-        results[i][6] = None
+        # results[i][6] = None # keep r[6]: needed for LAKEOUT inflow
 
     if csv_output:
         csv_output_folder = output_parameters["csv_output"].get(
@@ -213,8 +214,12 @@ def nwm_output_generator(
     if csv_output_folder or parquet_output_folder or rsrto or chrto or chano or test or wbdyo or stream_output:
 
         start = time.time()
+        # flow/velocity/depth INCLUDING the initial state at t0:
+        # time step k (k = 0 ... nts) is t0 + k*dt, so 3*(nts+1) columns.
+        # Results without a t0 column (e.g. diffusive) get NaN at t0.
         qvd_columns = pd.MultiIndex.from_product(
-            [range(nts), ["q", "v", "d"]]
+            #OLD (flowveldepth values after t0; initial state at t0 excluded): [range(nts), ["q", "v", "d"]]
+            [range(nts+1), ["q", "v", "d"]]
         ).to_flat_index()
 
         flowveldepth = pd.concat(
@@ -228,11 +233,15 @@ def nwm_output_generator(
 
             # create waterbody dataframe for output to netcdf file
             i_columns = pd.MultiIndex.from_product(
-                [range(nts), ["i"]]
+                #OLD (flowveldepth values after t0; initial state at t0 excluded): [range(nts), ["i"]]
+                [range(int(nts) + 1), ["i"]]
             ).to_flat_index()
-
+            
+            # inflow (r[6]) (=upstream flows) starts at t0+dt: prepend a NaN column for t0
             wbdy = pd.concat(
-                [pd.DataFrame(r[6], index=r[0], columns=i_columns) for r in results],
+                #[pd.DataFrame(r[6], index=r[0], columns=i_columns) for r in results],
+                [pd.DataFrame(np.hstack([np.full((r[6].shape[0], 1), np.nan, dtype=r[6].dtype), r[6]]),
+                            index=r[0], columns=i_columns) for r in results],
                 copy=False,
             )
 
@@ -247,13 +256,16 @@ def nwm_output_generator(
                 wbdy = wbdy.rename(index=dict(duplicate_ids_df[['synthetic_ids','lake_id']].values))
 
             timestep, variable = zip(*flow_df.columns.tolist())
-            timestep_index = np.where(((np.array(list(set(list(timestep)))) + 1) * dt) % (dt * qts_subdivisions) == 0)
+            #OLD (flowveldepth values after t0; initial state at t0 excluded): timestep_index = np.where(((np.array(list(set(list(timestep)))) + 1) * dt) % (dt * qts_subdivisions) == 0)
+            timestep_index = np.where((np.array(sorted(set(timestep))) * dt) % (dt * qts_subdivisions) == 0)
+            
             ts_set = set(timestep_index[0].tolist())
             flow_df_col_index = [i for i, e in enumerate(timestep) if e in ts_set]
             flow_df = flow_df.iloc[:,flow_df_col_index]
 
             timestep, variable = zip(*wbdy.columns.tolist())
-            timestep_index = np.where(((np.array(list(set(list(timestep)))) + 1) * dt) % (dt * qts_subdivisions) == 0)
+            #OLD (flowveldepth values after t0; initial state at t0 excluded): timestep_index = np.where(((np.array(list(set(list(timestep)))) + 1) * dt) % (dt * qts_subdivisions) == 0)
+            timestep_index = np.where((np.array(sorted(set(timestep))) * dt) % (dt * qts_subdivisions) == 0)            
             ts_set = set(timestep_index[0].tolist())
             wbdy_col_index = [i for i, e in enumerate(timestep) if e in ts_set]
             i_df = wbdy.iloc[:,wbdy_col_index]
@@ -517,8 +529,9 @@ def nwm_output_generator(
         flowveldepth = flowveldepth.sort_index()
         configuration = output_parameters["parquet_output"].get("configuration")
         prefix_ids = output_parameters["parquet_output"].get("prefix_ids")
-        timeseries_df = _parquet_output_format_converter(flowveldepth, restart_parameters.get("start_datetime"), dt,
+        timeseries_df = _parquet_output_format_converter(flowveldepth.copy(), restart_parameters.get("start_datetime"), dt,
                                                          configuration, prefix_ids)
+        
 
         parquet_output_segments_str = [prefix_ids + '-' + str(segment) for segment in parquet_output_segments]
         timeseries_df.loc[timeseries_df['location_id'].isin(parquet_output_segments_str)].to_parquet(
@@ -625,3 +638,122 @@ def nwm_output_generator(
         )
 
         LOG.debug("parity check complete in %s seconds." % (time.time() - start_time))
+
+
+# ---------------------------------------------------------------------------
+# Extract flow, velocity, depth, ck, X, Km per flowpath from `results`
+# (compute.py, compute_nhd_routing_v02, just before `return results, subnetwork_list`)
+#
+# Each item r in `results` is the tuple returned by mc_reach.compute_network_structured:
+#   r[0]  : flowpath IDs                                   shape (nseg,)
+#   r[1]  : q, v, d interleaved, t0 ... t0+nts*dt           shape (nseg, 3*(nts+1))
+#           columns = q(t0), v(t0), d(t0), q(t0+dt), v(t0+dt), d(t0+dt), ...
+#   r[10] : ck, X, Km interleaved, t0+dt ... t0+nts*dt      shape (nseg, 3*nts)
+#           columns = ck(t0+dt), X(t0+dt), Km(t0+dt), ck(t0+2dt), ...
+# `results` is a list because there is one tuple per subnetwork / reach group.
+# ---------------------------------------------------------------------------
+import numpy as np
+import pandas as pd
+
+
+# ===========================================================================
+# Method 1: numpy arrays  (rows = flowpath, columns = time step)
+# ===========================================================================
+def extract_numpy(results):
+    ids = np.concatenate([r[0] for r in results])                         # (nseg,)
+    fvd = np.concatenate([r[1] for r in results], axis=0)                 # (nseg, 3*(nts+1))
+    mcp = np.concatenate([r[10] for r in results], axis=0)                # (nseg, 3*nts)
+
+    nseg = ids.size
+    fvd = fvd.reshape(nseg, -1, 3)                                        # (nseg, nts+1, 3)
+    mcp = mcp.reshape(nseg, -1, 3)                                        # (nseg, nts,   3)
+
+    # put a NaN column at t0 in front of ck, X, Km so every variable has nts+1 columns
+    pad = np.full((nseg, 1, 3), np.nan, dtype=mcp.dtype)
+    mcp = np.concatenate([pad, mcp], axis=1)                              # (nseg, nts+1, 3)
+
+    out = {
+        "ids": ids,
+        "q":  fvd[:, :, 0], "v": fvd[:, :, 1], "d":  fvd[:, :, 2],
+        "ck": mcp[:, :, 0], "X": mcp[:, :, 1], "Km": mcp[:, :, 2],
+    }
+    return out
+
+
+# ===========================================================================
+# Method 2: DataFrames  (index = flowpath ID, columns = datetime), one per variable
+# ===========================================================================
+def extract_dataframes(results, t0, dt):
+    a = extract_numpy(results)
+    times = pd.date_range(start=t0, periods=a["q"].shape[1],
+                          freq=pd.Timedelta(seconds=dt))                  # t0 ... t0+nts*dt
+    idx = pd.Index(a["ids"], name="flowpath_id")
+
+    dfs = {}
+    for var in ["q", "v", "d", "ck", "X", "Km"]:
+        df = pd.DataFrame(a[var], index=idx, columns=times)
+        df = df[~df.index.duplicated(keep="first")].sort_index()          # safety: one row per ID
+        dfs[var] = df
+    return dfs
+
+
+# ===========================================================================
+# Usage inside compute.py (end of compute_nhd_routing_v02):
+#
+#     arr = extract_numpy(results)
+#     q_np  = arr["q"]                     # (nseg, nts+1), row order = arr["ids"]
+#     row   = np.where(arr["ids"] == 2416831)[0][0]
+#     q_np[row, :]                         # flow time series for flowpath 2416831
+#
+#     dfs = extract_dataframes(results, t0, dt)
+#     dfs["q"].loc[2416831]                # flow time series for flowpath 2416831
+#     dfs["Km"].loc[:, "2022-08-22 05:00"] # Km of every flowpath at one time
+#
+#     # optional: one CSV per variable
+#     import os
+#     outdir = "/home/dongha.kim/github/ciroh-troute/test/Texas/output"
+#     os.makedirs(outdir, exist_ok=True)
+#     for var, df in dfs.items():
+#         df.to_csv(os.path.join(outdir, f"{var}_by_flowpath.csv"))
+#
+#     return results, subnetwork_list
+# ===========================================================================
+# ===========================================================================
+# Method 1: numpy arrays  (rows = flowpath, columns = time step)
+# ===========================================================================
+def extract_results_numpy(results):
+    ids = np.concatenate([r[0] for r in results])                         # (nseg,)
+    fvd = np.concatenate([r[1] for r in results], axis=0)                 # (nseg, 3*(nts+1))
+    mcp = np.concatenate([r[10] for r in results], axis=0)                # (nseg, 3*nts)
+
+    nseg = ids.size
+    fvd = fvd.reshape(nseg, -1, 3)                                        # (nseg, nts+1, 3)
+    mcp = mcp.reshape(nseg, -1, 3)                                        # (nseg, nts,   3)
+
+    # put a NaN column at t0 in front of ck, X, Km so every variable has nts+1 columns
+    pad = np.full((nseg, 1, 3), np.nan, dtype=mcp.dtype)
+    mcp = np.concatenate([pad, mcp], axis=1)                              # (nseg, nts+1, 3)
+
+    out = {
+        "ids": ids,
+        "q":  fvd[:, :, 0], "v": fvd[:, :, 1], "d":  fvd[:, :, 2],
+        "ck": mcp[:, :, 0], "X": mcp[:, :, 1], "Km": mcp[:, :, 2],
+    }
+    return out
+
+
+# ===========================================================================
+# Method 2: DataFrames  (index = flowpath ID, columns = datetime), one per variable
+# ===========================================================================
+def extract_results_dataframes(results, t0, dt):
+    a = extract_numpy(results)
+    times = pd.date_range(start=t0, periods=a["q"].shape[1],
+                          freq=pd.Timedelta(seconds=dt))                  # t0 ... t0+nts*dt
+    idx = pd.Index(a["ids"], name="flowpath_id")
+
+    dfs = {}
+    for var in ["q", "v", "d", "ck", "X", "Km"]:
+        df = pd.DataFrame(a[var], index=idx, columns=times)
+        df = df[~df.index.duplicated(keep="first")].sort_index()          # safety: one row per ID
+        dfs[var] = df
+    return dfs

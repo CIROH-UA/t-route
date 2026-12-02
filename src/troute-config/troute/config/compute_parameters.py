@@ -302,11 +302,6 @@ class StreamflowDA(BaseModel):
     This bypasses all the usual DA file reading logic via usgs_timeslices_folder and uses the feather file directly.
     Setting this will turn on streamflow nudging regardless of it's value in the config.
     """
-    streamflow_kalman_filter: bool = False
-    """
-    If True, enable streamflow Kalman Filter data assimilation for MC by default. 
-    NOTE: Not yet implemented, leave as False. (June 25, 2024)
-    """
 
 class ReservoirPersistenceDA(BaseModel):
     """

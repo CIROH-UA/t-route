@@ -144,7 +144,7 @@ class BmiTroute:
         elif ekf:
             usgs_df_for_nudge = pd.DataFrame()
             self.discharge_obs = self.data_assimilation.usgs_df.iloc[:, int(self._current_time/300):]
-
+        import pdb; pdb.set_trace()
         #route the model with the network information and correct lateral flows
         run_results = nwm_route(
             self.network.connections,
@@ -196,11 +196,12 @@ class BmiTroute:
         self.subnetwork_list = run_results[1]
         self.run_results = run_results[0]
 
+        import pdb; pdb.set_trace()
         #updates the q0 for the next run
         self.network.new_q0(self.run_results)
         self.network.update_waterbody_water_elevation()
         self.data_assimilation.update_after_compute(self.run_results, dt)
-
+        
         #this updates the output variable that can be referenced by the get function of the model
         self.update_output_var_store(self.run_results)
 
@@ -377,14 +378,18 @@ class BmiTroute:
         #update the qu0 and qd0 with improved discharge
         #associated with sorted reach_list
         if self.input_var_store["initial_discharge"] is not None:
-            qu0 = self.input_var_store["initial_discharge"]
-            qd0 = self.input_var_store["initial_discharge"]
+            #OLD: qu0 = self.input_var_store["initial_discharge"]  
+            qd0 = self.input_var_store["initial_discharge"] #q0 columns: qd0, vel0, depth0, x0, k0
         else:
             raise ValueError("Discharge has not been updated with improved discharge")
 
         #the dataframe also has height that needs to be sorted too
         if self._sorted_indices is not None:
-            h0 = self.network.q0['h0'].values[self._sorted_indices]
+            #OLD: h0 = self.network.q0['h0'].values[self._sorted_indices]
+            depth0 = self.network.q0['depth0'].values[self._sorted_indices]
+            vel0   = self.network.q0['vel0'].values[self._sorted_indices]
+            x0     = self.network.q0['x0'].values[self._sorted_indices]
+            k0     = self.network.q0['k0'].values[self._sorted_indices]
         else:
             raise ValueError("The indices have not been sorted yet. This indicates routing has not been done ever before.")
 
@@ -396,9 +401,14 @@ class BmiTroute:
 
         if self.network.q0 is not None:
             self.network.q0.index = reach_list
-            self.network.q0["h0"] = h0
-            self.network.q0["qu0"] = qu0
-            self.network.q0["qd0"] = qd0
+            #OLD: self.network.q0["h0"] = h0
+            #OLD: self.network.q0["qu0"] = qu0
+            #OLD: self.network.q0["qd0"] = qd0
+            self.network.q0["qd0"]    = qd0
+            self.network.q0["vel0"]   = vel0
+            self.network.q0["depth0"] = depth0
+            self.network.q0["x0"]     = x0
+            self.network.q0["k0"]     = k0
 
 
     def set_value(self, name, src):

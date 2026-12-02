@@ -557,7 +557,8 @@ def write_chanobs(
     gage_flow_data = flowveldepth.loc[link_gage_df_nona.index].iloc[:,::3].to_numpy(dtype="float32") 
     
     # array of simulation time
-    gage_flow_time = [t0 + timedelta(seconds = (i+1) * dt) for i in range(nts)]
+    # OLD (flowveldepth values after t0; initial state at t0 excluded): gage_flow_time = [t0 + timedelta(seconds = (i+1) * dt) for i in range(nts)]
+    gage_flow_time = [t0 + timedelta(seconds = i * dt) for i in range(nts + 1)]   # time step 0 = t0
     
     if not chanobs_filepath.is_file():
         
@@ -655,17 +656,21 @@ def write_chanobs(
 
             # =========== format variable data to be appended =============== 
             time_new = date2num(
-                gage_flow_time, 
+                # OLD (flowveldepth values after t0; initial state at t0 excluded): gage_flow_time, 
+                gage_flow_time[1:], # skip t0 when appending: it equals the previous loop's last time
                 units = "minutes since 1970-01-01 00:00:00 UTC",
                 calendar = "gregorian"
             )
 
-            flow_new = gage_flow_data.T
+            #OLD (flowveldepth values after t0; initial state at t0 excluded) flow_new = gage_flow_data.T
+            flow_new = gage_flow_data.T[1:]
             
             # =========== append new flow data =============== 
             tshape = len(f.dimensions['time'])
-            f['time'][tshape:(tshape+nts)] = time_new
-            f['streamflow'][tshape:(tshape+nts)] = flow_new
+            #OLD (flowveldepth values after t0; initial state at t0 excluded): f['time'][tshape:(tshape+nts)] = time_new
+            #f['streamflow'][tshape:(tshape+nts)] = flow_new
+            f['time'][tshape:(tshape+len(time_new))] = time_new
+            f['streamflow'][tshape:(tshape+len(time_new))] = flow_new
             
 def write_to_netcdf(f, variables, datatype = 'f4'):
     
@@ -747,8 +752,12 @@ def write_chrtout(
     # count the number of simulated timesteps
     nsteps = len(flowveldepth.loc[:,::3].columns)
     
-    # determine how many files to write results out to
-    nfiles_to_write = int(np.floor(nsteps / qts_subdivisions))
+    # OLD (flowveldepth values after t0; initial state at t0 excluded): determine how many files to write results out to
+    # nfiles_to_write = int(np.floor(nsteps / qts_subdivisions))
+    
+    # CHRTOUT file n is valid at t0 + n*dt_qlat = time step n*qts_subdivisions,
+    # so file 0 (t0) gets the initial state.
+    nfiles_to_write = min(len(chrtout_files), len(range(0, nsteps, qts_subdivisions)))
     
     if nfiles_to_write >= 1:
         
@@ -756,7 +765,10 @@ def write_chrtout(
         LOG.debug("Extracting flow DataFrame on qts_subdivisions from FVD DataFrame")
         start = time.time()
 
-        flow = flowveldepth.loc[:, ::3].iloc[:, qts_subdivisions-1::qts_subdivisions]
+        # OLD (flowveldepth values after t0; initial state at t0 excluded): 
+        #flow = flowveldepth.loc[:, ::3].iloc[:, qts_subdivisions-1::qts_subdivisions]
+        # flow at each CHRTOUT file's own time: time steps 0, qts, 2*qts, ... (t0 first)
+        flow = flowveldepth.loc[:, ::3].iloc[:, 0::qts_subdivisions]
         
         LOG.debug("Extracting flow DataFrame took %s seconds." % (time.time() - start))
         
@@ -1548,12 +1560,12 @@ def write_lite_restart(
     -----------
         
     '''
-    
     output_directory = restart_parameters.get('lite_restart_output_directory', None)
     if output_directory:
         
         # create pathlib object for output directory
         output_path = pathlib.Path(output_directory)
+        output_path.mkdir(parents=True, exist_ok=True)
         
         # create restart filenames
         t0_str = t0.strftime("%Y%m%d%H%M")
@@ -1612,7 +1624,8 @@ def write_hydro_rst(
     # Assemble the simulation tme domain
     t0_array = np.array(t0, dtype=np.datetime64)
     troute_dt = np.timedelta64(dt_troute, "s")
-    troute_timestamps = (t0_array + troute_dt) + np.arange(nts_troute) * troute_dt
+    # OLD (flowveldepth values after t0; initial state at t0 excluded): troute_timestamps = (t0_array + troute_dt) + np.arange(nts_troute) * troute_dt
+    troute_timestamps = t0_array + np.arange(nts_troute + 1) * troute_dt    # time step 0 = t0
     
     LOG.debug('t-route intialized at %s' % (np.datetime_as_string(t0_array)))
     LOG.debug('t-route first simulated time at %s' % (np.datetime_as_string(troute_timestamps[0])))
@@ -1895,7 +1908,8 @@ def write_waterbody_netcdf(
     wbdy_type = waterbody_types_df.reservoir_type.to_numpy(dtype = 'int32')
 
     # array of simulation time
-    wbdy_time = [t0 + timedelta(seconds = (time_index + 1) * dt)]
+    # OLD (flowveldepth values after t0; initial state at t0 excluded): wbdy_time = [t0 + timedelta(seconds = (time_index + 1) * dt)]
+    wbdy_time = [t0 + timedelta(seconds = time_index * dt)]   # time step 0 = t0
     
     if wbdy_filepath:
         
@@ -2450,16 +2464,21 @@ def write_flowveldepth(
 
     n_timesteps = flowveldepth.shape[1] // 3
     ts = stream_output_internal_frequency // (dt // 60)
-    ind = np.arange(ts-1, n_timesteps, ts)
-    timestamps_sec = np.array([(i+1)*dt for i in ind])
+    # OLD (flowveldepth values after t0; initial state at t0 excluded): 
+    #ind = np.arange(ts-1, n_timesteps, ts)
+    #timestamps_sec = np.array([(i+1)*dt for i in ind])
+    # flowveldepth includes t0: time step k is t0 + k*dt
+    ind = np.arange(0, n_timesteps, ts)
+    timestamps_sec = np.array([i*dt for i in ind])
     
     flow = flowveldepth.iloc[:, 0::3].iloc[:, ind]
     velocity = flowveldepth.iloc[:, 1::3].iloc[:, ind]
     depth = flowveldepth.iloc[:, 2::3].iloc[:, ind]
 
-    if np.all(nudge[:, 0] == 0):
-        nudge = nudge[:, 1:]
-    
+    # nudge has nsteps+1 columns with column 0 = t0, matching flowveldepth 
+    # OLD (flowveldepth values after t0; initial state at t0 excluded): if np.all(nudge[:, 0] == 0):
+    #    nudge = nudge[:, 1:]
+           
     nudge_df = pd.DataFrame(
         data=nudge[:, ind] if nudge.size > 0 else np.array([]).reshape(0, len(ind)), 
         index=usgs_positions_id,
@@ -2503,218 +2522,32 @@ def write_flowveldepth(
         num_files = max(1, (flowveldepth.shape[1] // 3 * dt) // (stream_output_timediff * 60 * 60))
         
         if cpu_pool > 1 and num_files > 1:
-            chunks = [(i * ts_per_file, ts_per_file, 
-                      t0 + timedelta(hours=i*stream_output_timediff))
-                     for i in range(num_files)]
+            
+            # OLD (flowveldepth values after t0; initial state at t0 excluded): chunks = [(i * ts_per_file, ts_per_file, 
+            #          t0 + timedelta(hours=i*stream_output_timediff))
+            #         for i in range(num_files)]
+
+            chunks = [(i * ts_per_file,
+                        ts_per_file if i < num_files - 1 else len(ind) - i * ts_per_file,
+                        t0 + timedelta(hours=i*stream_output_timediff))
+                        for i in range(num_files)]
             
             with Parallel(n_jobs=cpu_pool) as parallel:
                 parallel(delayed(process_chunk)(*chunk) for chunk in chunks)
         else:
             for i in range(num_files):
-                process_chunk(i * ts_per_file, ts_per_file,
-                            t0 + timedelta(hours=i*stream_output_timediff))
+                # OLD (flowveldepth values after t0; initial state at t0 excluded): process_chunk(i * ts_per_file, ts_per_file,
+                #            t0 + timedelta(hours=i*stream_output_timediff))
+                
+                # last file also takes any remaining time steps (t0 adds one)
+                size = ts_per_file if i < num_files - 1 else len(ind) - i * ts_per_file
+                process_chunk(i * ts_per_file, size,
+                             t0 + timedelta(hours=i*stream_output_timediff))
     
     elif stream_output_timediff == -1:
         process_chunk(0, len(ind), t0)
 
     LOG.debug("Completed the write_flowveldepth function")
-
     
 
 
-#TODO Delete these function. They've been replace by the above two functions. Keep here for
-# now until functions above are properly vetted.
-
-
-# def helper_write_flowveldepth(flowveldepth, subset_df, current_time_step, 
-#                   stream_output_directory, stream_output_type, gage, 
-#                   nudge_timesteps, time_dim, stream_output_internal_frequency, time_steps,
-#                   counter, t0, stream_output_timediff):
-#     '''
-#     Just a helper function for 'write_flowveldepth_netcdf' function for parallel computing.
-#     '''
-    
-#     if stream_output_directory:
-#             if stream_output_type =='.nc':
-#                 file_name = f"{current_time_step}.flowveldepth.nc"
-
-#             elif stream_output_type=='.csv':
-#                 file_name = f"{current_time_step}.flowveldepth.csv"
-#                 # Save the data to CSV file
-#                 subset_df.to_csv(f"{stream_output_directory}/{file_name}", index=True)
-#                 LOG.debug(f"Flowveldepth data saved as CSV files in {stream_output_directory}")
-
-#             elif stream_output_type=='.pkl':
-#                 file_name = f"{current_time_step}.flowveldepth.pkl"
-#                 # Save the data to Pickle file
-#                 subset_df.to_pickle(f"{stream_output_directory}/{file_name}")
-#                 LOG.debug(f"Flowveldepth data saved as PICKLE files in {stream_output_directory}")
-                
-#             else:
-#                 print('WRONG FORMAT')
-        
-#     if stream_output_directory:
-#         if (stream_output_type =='.nc'):
-#             # Open netCDF4 Dataset in write mode
-#             with netCDF4.Dataset(
-#                 filename=f"{stream_output_directory}/{file_name}",
-#                 mode='w',
-#                 format='NETCDF4'
-#             ) as ncfile:
-
-#                 # ============ DIMENSIONS ===================
-#                 _ = ncfile.createDimension('feature_id', None)
-#                 _ = ncfile.createDimension('time_step (sec)', subset_df.iloc[:, 0::4].shape[1])
-#                 _ = ncfile.createDimension('gage', gage)
-#                 _ = ncfile.createDimension('nudge_timestep', nudge_timesteps)  # Add dimension for nudge time steps
-                
-#                 # =========== q,v,d,ndg VARIABLES ===============
-#                 for counters, var in enumerate(['flowrate', 'velocity', 'depth', 'nudge']):
-#                     QVD = ncfile.createVariable(
-#                         varname=var,
-#                         datatype=np.float32,
-#                         dimensions=('feature_id', 'time_step (sec)',),
-#                     )
-
-#                     QVD.units = 'm3/s m/s m m3/s'
-#                     QVD.description = f'Data for {var}'
-                    
-#                     # Prepare data for writing
-#                     data_array = subset_df.iloc[:, counters::4].to_numpy(dtype=np.float32)
-                    
-#                     # Set data for each feature_id and time_step
-#                     ncfile.variables[var][:] = data_array
-#                 feature_id = ncfile.createVariable(
-#                     varname='feature_id',
-#                     datatype=np.int32,
-#                     dimensions=('feature_id',),
-#                 )
-#                 feature_id[:] = flowveldepth.index.to_numpy(dtype=np.int32)
-#                 feature_id.units = 'None'
-#                 feature_id.description = 'Feature IDs'
-#                 ###
-#                 time_step = ncfile.createVariable(
-#                     varname='time_step (sec)',
-#                     datatype=np.int32,
-#                     dimensions=('time_step (sec)',),
-#                 )
-#                 time_step[:] = np.array(time_dim[:subset_df.iloc[:, 0::4].shape[1]], dtype=np.int32)
-#                 time_step.units = 'sec'
-#                 time_step.description = 'time stamp'
-#                 # =========== GLOBAL ATTRIBUTES ===============
-#                 ncfile.setncatts(
-#                     {
-#                         'TITLE': 'OUTPUT FROM T-ROUTE',
-#                         'Time step (sec)': f'{stream_output_internal_frequency}',
-#                         'model_initialization_time': t0.strftime('%Y-%m-%d_%H:%M:%S'),
-#                         'model_reference_time': time_steps[counter].strftime('%Y-%m-%d_%H:%M:%S'),
-#                         'comment': f'The file includes {stream_output_timediff} hour data which includes {len(time_dim)} timesteps',
-#                         'code_version': '',
-#                     }
-#                 )
-#                 LOG.debug(f"Flowveldepth data saved as NetCDF files in {stream_output_directory}")
-
-# def write_flowveldepth_netcdf(stream_output_directory, 
-#                               flowveldepth, 
-#                               nudge, 
-#                               usgs_positions_id, 
-#                               t0, 
-#                               stream_output_timediff, 
-#                               stream_output_type,
-#                               stream_output_internal_frequency = 5,
-#                               cpu_pool = 6):
-#     '''
-#     Write the results of flowveldepth and nudge to netcdf- break. 
-#     Arguments
-#     -------------
-#     stream_output_directory (Path or string) - directory where file will be created
-#     flowveldepth (DataFrame) -  including flowrate, velocity, and depth for each time step
-#     nudge (numpy.ndarray) - nudge data with shape (76, 289)
-#     usgs_positions_id (array) - Position ids of usgs gages
-#     '''
-#     # Number of timesteps and features
-#     print('step 1...')
-#     nsteps = len(flowveldepth.columns) // 3
-#     num_features = len(flowveldepth)
-#     nstep_nc = 12 * stream_output_timediff
-#     # Check if the first column of nudge is all zeros
-#     if np.all(nudge[:, 0] == 0):
-#         # Drop the first column
-#         nudge = nudge[:, 1:]
-
-#     gage, nudge_timesteps = nudge.shape
-#     print('step 2...')
-#     #--------- Add 'nudge' column based on usgs_positions_id----------
-    
-#     # Create a copy of the flowveldepth DataFrame to add 'ndg' columns
-#     qvd_ndg = flowveldepth.copy()
-#     # Create a list for names of the columns for nudge values
-#     ndg_columns = [(j,'ndg') for j in range(nsteps)]
-
-#     if len(usgs_positions_id)>0:
-#         # Add 'ndg' columns based on usgs_positions_id
-#         for i, usgs_id in enumerate(usgs_positions_id):
-#             # Extract the corresponding nudge values for the usgs_id
-#             nudge_values = nudge[i]
-
-#             # Assign nudge values to 'ndg' columns for the corresponding row
-#             qvd_ndg.loc[usgs_id, ndg_columns] = nudge_values
-#     else:
-#         print('step 3...')
-#         qvd_ndg.loc[:, ndg_columns] = -9999.0
-
-#     print('step 4...')
-#     new_order = [(i, attr) for i in range(0, nsteps) for attr in ['q', 'v', 'd', 'ndg']]
-#     # Reorder the columns
-#     qvd_ndg = qvd_ndg[new_order]
-    
-#     # renaming the columns based on timestamp
-#     print('step 5...')
-#     column_name_timeStamp = [t0 + timedelta(minutes=(i * 5)) for i in range(nsteps)]
-#     new_column_name_timeStamp = [(attr + '_' +str(cnt) + '_' + times.strftime('%Y%m%d%H%M')) for cnt, times in enumerate(column_name_timeStamp) for attr in ['q', 'v', 'd', 'ndg']]
-#     qvd_ndg.columns = new_column_name_timeStamp
-
-#     # Create time step values based on t0
-#     print('step 6...')
-#     time_steps = [t0 + timedelta(hours= (i * stream_output_timediff)) for i in range(nsteps//nstep_nc)]
-#     time_dim = [t * stream_output_internal_frequency*60 for t in range(1, int(stream_output_timediff * 60 / stream_output_internal_frequency) + 1)]
-#     jobs = []
-    
-#     for counter, i in enumerate(range(0, nsteps, nstep_nc)):
-        
-        
-#         # Define the range of columns for this file
-#         start_col = i * 4
-#         end_col = min((i + nstep_nc) * 4 , nsteps * 4)
-#         selected_col = stream_output_internal_frequency // 5
-#         # Create a subset DataFrame for the current range of columns
-#         # subset_df = qvd_ndg.iloc[:, start_col:end_col]
-#         # Create a list of column names to keep
-#         columns_to_keep = [col for col in qvd_ndg.columns[start_col:end_col] if int(col.split('_')[1]) % selected_col == 0]
-#         subset_df = qvd_ndg[columns_to_keep]
-#         subset_df.columns = ['_'.join([col.split('_')[0], col.split('_')[2]]) for col in subset_df.columns]
-        
-#         # Create the file name based on the current time step
-#         import pdb; pdb.set_trace()
-#         current_time_step = time_steps[counter].strftime('%Y%m%d%H%M')
-        
-#         args = (flowveldepth, subset_df, current_time_step, 
-#         stream_output_directory, stream_output_type, gage, 
-#         nudge_timesteps, time_dim, stream_output_internal_frequency, time_steps,
-#         counter, t0, stream_output_timediff)
-        
-#         if cpu_pool > 1:
-#             jobs.append(delayed(helper_write_flowveldepth)(*args))
-#             LOG.debug(f"Job for step {counter} added for parallel processing.")
-#         else:
-#             helper_write_flowveldepth(*args)
-
-#     if cpu_pool > 1:
-#         try:
-#             # Execute all jobs in parallel
-#             with Parallel(n_jobs=cpu_pool) as parallel:
-#                 parallel(jobs)
-#         except Exception as e:
-#             LOG.error("Error during parallel processing: %s", e)   
-    
-#     LOG.debug("Completed the write_flowveldepth_netcdf function") 

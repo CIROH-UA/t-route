@@ -21,7 +21,7 @@ from .preprocess import (
     nwm_forcing_preprocess,
     unpack_nwm_preprocess_data,
 )
-from .output import nwm_output_generator
+from .output import nwm_output_generator, extract_results_numpy, extract_results_dataframes
 from .log_level_set import log_level_set
 from troute.routing.compute import compute_nhd_routing_v02, compute_diffusive_routing, compute_log_mc, compute_log_diff
 
@@ -280,16 +280,33 @@ def main_v04(argv):
         subnetwork_list = run_results[1]
         run_results = run_results[0]
 
+        # TO BE DELETED LATER:
+        '''
+        # Extract the results of selected variables using numpy arrays
+        fvd_cxk_np = extract_results_numpy(run_results)
+        #for example, 
+        row = np.where(fvd_cxk_np["ids"] == 2416831)[0][0]   # row number of this flowpath
+        q_2416831 = fvd_cxk_np["q"][row, :]                  # flow at t0 ... t0+nts*dt
+
+        # Extract the results of selected variables using dataframes
+        fvd_cxk_df = extract_results_dataframes(run_results,network.t0,dt)
+        #for example, dfs["q"].loc[[2416831]]                     # same values as a one-row DataFrame (double brackets)
+        dfs["q"].loc[2416831].to_numpy()            # plain numpy array, t0 ... t0+nts*dt
+        dfs["q"].loc[2416831, "2022-08-22 05:00"]   # single value at one time
+        dfs["q"].loc[[2416831, 2436990]]            # several flowpaths at once
+        '''
+        
         route_end_time = time.time()
         task_times['route_time'] += route_end_time - route_start_time
 
         # create initial conditions for next loop itteration
         network.new_q0(run_results)
+        
         network.update_waterbody_water_elevation()
 
         # update reservoir parameters and lastobs_df
         data_assimilation.update_after_compute(run_results, dt*nts)
-
+        import pdb; pdb.set_trace()
         # TODO move the conditional call to write_lite_restart to nwm_output_generator.
         if output_parameters:
             if output_parameters['lite_restart'] is not None:
@@ -301,6 +318,8 @@ def main_v04(argv):
                 )
 
         # Prepare input forcing for next time loop simulation when mutiple time loops are presented.
+        # Ignored when nex- files are used for  it runs across the entire simulation period, 
+        # ignoring max_loop_size.
         if run_set_iterator < len(run_sets) - 1:
             # update t0
             network.new_t0(dt,nts)
@@ -1290,7 +1309,8 @@ def nwm_route(
             [range(nts), ["q", "v", "d"]]
         ).to_flat_index()
         flowveldepth = pd.concat(
-            [pd.DataFrame(r[1], index=r[0], columns=qvd_columns) for r in results],
+            #OLD (as flowveldepth now include values at t0 and diffusive expect values from t0+dt): [pd.DataFrame(r[1], index=r[0], columns=qvd_columns) for r in results],
+            [pd.DataFrame(r[1][:, -3*int(nts):], index=r[0], columns=qvd_columns) for r in results],  # drop t0
             copy=False,
         )
         '''
@@ -1366,7 +1386,14 @@ def new_nwm_q0(run_results):
         # [pd.DataFrame(r[1][:,-3:], index=r[0], columns=["qu0", "v0", "h0"]) for r in run_results],
         [
             pd.DataFrame(
-                r[1][:, [-3, -3, -1]], index=r[0], columns=["qu0", "qd0", "h0"]
+                #r[1][:, [-3, -3, -1]], index=r[0], columns=["qu0", "qd0", "h0"]
+                np.hstack([
+                    r[1][:, -3:],                                         # q, v, d at the final time step
+                    r[10][:, -2:] if len(r) > 10                          # X, Km at the final time step
+                    else np.zeros((r[1].shape[0], 2), dtype="float32"),   # (diffusive results have no r[10])
+                ]),
+                index=r[0],
+                columns=["qd0", "vel0", "depth0", "x0", "k0"],
             )
             for r in run_results
         ],
@@ -1379,7 +1406,8 @@ def get_waterbody_water_elevation(waterbodies_df, q0):
     Update the starting water_elevation of each lake/reservoir
     with depth values from q0
     """
-    waterbodies_df.update(q0)
+    #OLD: waterbodies_df.update(q0)
+    waterbodies_df.update(q0[["qd0", "depth0"]].rename(columns={"depth0": "h0"})) #(waterbodies_df uses qd0/h0; q0 uses qd0/depth0)
 
     return waterbodies_df
 
